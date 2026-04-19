@@ -1,0 +1,144 @@
+{
+  "name": "management_checkout_cart",
+  "type": "backend",
+  "domain": "E-commerce — Shopping Cart & Checkout",
+  "description": "Legacy checkout/cart microservice for a Brazilian e-commerce platform. Handles cart lifecycle, item management, coupon-based discounts, shipping calculation based on destination state, and address lookup by CEP. Intentionally carries realistic technical debt accumulated from multiple developers shipping features without refactoring.",
+  "architecture": {
+    "style": "Monolithic layered REST service (Controller -> Service -> Repository) built on Spring Boot with JPA/H2",
+    "layers": [
+      "controller (REST entrypoints, leaking business logic)",
+      "service (single God class orchestrating all domain operations)",
+      "repository (Spring Data JPA interfaces)",
+      "entity (JPA-mapped Cart and CartItem)",
+      "dto (request/response payloads, includes nested inner DTO)",
+      "client (ViaCEP HTTP client, defined but unused)",
+      "config (RestTemplate and Swagger beans)",
+      "exception (one specific + one generic catch-all exception)"
+    ],
+    "notes": "Layering is violated in multiple directions: the controller calculates subtotals inline and injects CartRepository directly, bypassing the service. The service layer is concentrated in a single God class (CheckoutService) with cart CRUD, pricing, discounting, address lookup, and shipping all mixed together. A ViaCepClient abstraction exists but is dead code — the service calls ViaCEP directly with RestTemplate. No global exception handler, no DTO/entity separation at controller boundary (entities are returned raw), no domain model — logic is purely procedural over anemic entities."
+  },
+  "features": [
+    "Create empty cart and retrieve cart with computed subtotal",
+    "Add items to cart with quantity merge when the same productId already exists",
+    "Update item quantity with implicit removal when quantity <= 0",
+    "Remove item from cart by productId",
+    "Apply hardcoded coupon-based discounts (PROMO10 = 10%, PROMO20 = 20%)",
+    "Calculate shipping based on destination UF vs. store state (SP) with free-shipping threshold at R$200",
+    "Full checkout computation returning subtotal, discount, shipping, total and itemized breakdown",
+    "Address lookup by Brazilian CEP via ViaCEP external API",
+    "Swagger/OpenAPI documentation exposed at /swagger-ui.html",
+    "H2 in-memory database seeded with sample cart and products via data.sql"
+  ],
+  "businessRules": [
+    "Subtotal = sum(unitPrice × quantity) for every item in the cart",
+    "Adding an item with an existing productId increases its quantity rather than duplicating the line",
+    "Updating an item to quantity <= 0 deletes the line from the cart",
+    "Coupon PROMO10 applies 10% off subtotal; PROMO20 applies 20%; any other/null coupon yields zero discount",
+    "Free shipping when subtotal >= R$200 (note: checkout() inconsistently applies this to subtotal - discount)",
+    "Shipping cost is R$10 when destination UF equals store state 'SP', otherwise R$20",
+    "Checkout is rejected with GenericException when the cart is empty",
+    "Total = subtotal - discount + shipping",
+    "Store origin state is hardcoded as 'SP' (no multi-warehouse support)"
+  ],
+  "endpoints": [
+    {"method": "POST", "path": "/checkout", "description": "Create a new empty cart"},
+    {"method": "GET", "path": "/checkout/{id}", "description": "Return cart with inline-calculated subtotal (or full checkout if coupon/cep query params are present)"},
+    {"method": "POST", "path": "/checkout/{id}/items", "description": "Add or merge an item into the cart"},
+    {"method": "PUT", "path": "/checkout/{id}/items/{productId}", "description": "Update quantity (removes item when quantity <= 0)"},
+    {"method": "DELETE", "path": "/checkout/{id}/items/{productId}", "description": "Remove item from cart"},
+    {"method": "GET", "path": "/checkout/{id}/shipping?cep={cep}", "description": "Calculate shipping for a cart given a destination CEP"},
+    {"method": "GET", "path": "/address/{cep}", "description": "Lookup address via ViaCEP"},
+    {"method": "GET", "path": "/checkout/all", "description": "List all carts — bypasses service layer, calls CartRepository directly"}
+  ],
+  "entities": [
+    {"name": "Cart", "description": "Aggregate root holding a collection of CartItem; persisted via JPA"},
+    {"name": "CartItem", "description": "Line item with productId, name, unitPrice and quantity, owned by a Cart"},
+    {"name": "AddressResponse (DTO)", "description": "Maps ViaCEP JSON response, used to extract destination UF"},
+    {"name": "CartItemRequest (DTO)", "description": "Payload for adding an item; no bean validation annotations"},
+    {"name": "CheckoutResponse (DTO)", "description": "Checkout result; contains nested CartItemResponse inner class"},
+    {"name": "ShippingResponse (DTO)", "description": "Shipping calculation output"}
+  ],
+  "externalIntegrations": [
+    {
+      "name": "ViaCEP",
+      "type": "REST HTTP",
+      "url": "https://viacep.com.br/ws/{cep}/json/",
+      "purpose": "Resolve Brazilian address (including destination UF) from a CEP",
+      "notes": "Called directly via RestTemplate in CheckoutService.getAddress; the dedicated ViaCepClient bean is injected but never invoked. No timeout, no retry, no circuit breaker, errors wrapped in a generic exception."
+    }
+  ],
+  "technicalStack": [
+    "Java 17+",
+    "Spring Boot (Web, Data JPA)",
+    "Maven",
+    "H2 in-memory database",
+    "Spring RestTemplate",
+    "springdoc-openapi (Swagger UI)",
+    "SLF4J logging",
+    "JUnit 5 + Spring Boot Test",
+    "No Lombok, no MapStruct, no resilience library, no Bean Validation usage"
+  ],
+  "knownIssues": [
+    "Subtle shipping bug: checkout() uses (subtotal - discount) against the R$200 free-shipping threshold, while calculateShipping() uses raw subtotal — same cart can return different shipping costs between /checkout/{id} and /checkout/{id}/shipping",
+    "Subtotal calculation is duplicated in four places (CheckoutService.calculateSubtotal, getShipping, checkout, and CheckoutController.getCart/addItem) — fixing pricing requires editing multiple locations",
+    "Shipping logic duplicated between calculateShipping() and inline block in checkout(), drifting out of sync",
+    "ViaCepClient is injected but never called; all ViaCEP traffic goes through an inline RestTemplate call, defeating the abstraction",
+    "RestTemplate is configured without connect/read timeouts, so a slow ViaCEP response can hang request threads indefinitely",
+    "No retry or circuit breaker around ViaCEP; a transient failure causes the whole /address and /checkout?cep flow to fail",
+    "No input validation: CartItemRequest accepts null productId/name, negative prices, and zero/negative quantities without any @Valid/@NotNull/@Min enforcement",
+    "GenericException is used as a catch-all (empty cart, item not found, ViaCEP failures) making it impossible to map to appropriate HTTP status codes",
+    "Inconsistent error handling: controller mixes try/catch returning 400, 500, and notFound with no @ControllerAdvice",
+    "Cart concurrency is unhandled: two simultaneous addItem calls on the same cart can lose updates (no optimistic locking / @Version)",
+    "CheckoutController.getAllCarts bypasses the service layer and leaks all persisted carts with no pagination or authorization",
+    "Discount rules are hardcoded in if/else with no persistence, expiration, usage limit, or stacking policy",
+    "Store origin state is a hardcoded constant 'SP' — impossible to configure per environment or support multi-warehouse",
+    "Logging uses string concatenation (log.info(\"... \" + value)) instead of SLF4J placeholders, wasting CPU when the level is disabled and losing structured context",
+    "JPA entities are returned directly from controllers, coupling the HTTP contract to the persistence model and risking lazy-loading serialization issues",
+    "No authentication/authorization on any endpoint"
+  ],
+  "technicalDebts": [
+    "God class: CheckoutService concentrates cart CRUD, pricing, discounting, shipping and address lookup in ~280 lines",
+    "Business logic leaking into CheckoutController (inline subtotal calculation, direct repository injection)",
+    "Dead/unused abstraction: ViaCepClient kept alongside duplicate inline RestTemplate usage",
+    "Hardcoded domain configuration (store state, coupon codes, discount percentages, free-shipping threshold, shipping tariffs) with no externalized properties or Strategy pattern",
+    "Verbose hand-written getters/setters across entities and DTOs — no Lombok adoption",
+    "Nested inner DTO (CheckoutResponse.CartItemResponse) instead of a top-level class",
+    "No DTO mapping layer — JPA entities used directly in responses",
+    "No global @ControllerAdvice; error handling repeated ad-hoc in each endpoint",
+    "Tests rely on full @SpringBootTest with shared state instead of sliced/mocked unit tests"
+  ],
+  "codeSmells": [
+    "God class (CheckoutService)",
+    "Long method (CheckoutService.checkout orchestrates 6+ concerns)",
+    "Duplicated code (subtotal calculation x4, shipping rules x2)",
+    "Feature envy (CheckoutController reaching into Cart.getItems() to sum prices)",
+    "Primitive obsession (BigDecimal thresholds and UF codes as bare strings/constants)",
+    "Shotgun surgery (a pricing change requires edits across controller + three service methods)",
+    "Dead code (ViaCepClient injected but never invoked)",
+    "Catch-all exception handling with generic messages and lost stack traces",
+    "Magic numbers scattered inline (\"200\", \"10.00\", \"20.00\", \"0.10\", \"0.20\")",
+    "Returning raw Map<String,Object> from /checkout/{id} instead of a typed DTO"
+  ],
+  "testCoverage": {
+    "level": "low",
+    "notes": "Only CheckoutServiceTest with ~9 happy-path tests covering subtotal, add/remove item, quantity merge, PROMO10 discount, invalid coupon, and three shipping cases. No tests for checkout() orchestration, empty-cart rejection, PROMO20, the shipping threshold inconsistency bug, ViaCEP failure paths, controller layer, or negative/edge inputs. Uses full @SpringBootTest with shared H2 state and no mocking of the external ViaCEP call."
+  },
+  "observability": {
+    "logging": "weak",
+    "notes": "SLF4J is used but messages are built with string concatenation instead of parameterized placeholders, log levels are inconsistent (info/warn/error chosen ad-hoc), and there is no correlation/request ID, no MDC context, and no structured logging. No metrics (Micrometer/Actuator endpoints not configured beyond defaults), no tracing, no health checks exposed for external dependencies like ViaCEP."
+  },
+  "exerciseHooks": [
+    "Split CheckoutService into CartService, PricingService, DiscountService, ShippingService and AddressService with clear responsibilities",
+    "Extract subtotal computation into a single reusable method (or a value object on Cart) and remove the four duplicated copies",
+    "Fix the free-shipping threshold inconsistency by deciding whether the R$200 rule applies to subtotal or to (subtotal - discount) and unifying both code paths",
+    "Replace the hardcoded coupon if/else with a Strategy pattern or a Coupon entity persisted in the database, supporting expiration and usage limits",
+    "Route every ViaCEP call through ViaCepClient and delete the inline RestTemplate usage in CheckoutService.getAddress",
+    "Configure RestTemplate (or migrate to WebClient) with explicit connect/read timeouts and add retry + circuit breaker via Spring Retry or Resilience4j",
+    "Introduce Bean Validation (@Valid, @NotNull, @Positive, @Min) on CartItemRequest and update endpoints to return 400 with field-level error details",
+    "Add a @ControllerAdvice global exception handler, replace GenericException with domain-specific exceptions (EmptyCartException, ItemNotFoundException, AddressLookupException) and map them to proper HTTP status codes",
+    "Move subtotal and response-building logic out of CheckoutController and stop injecting CartRepository directly; remove or secure the /checkout/all endpoint and add pagination",
+    "Add optimistic locking (@Version) on Cart and write a concurrency test proving that simultaneous addItem calls no longer lose updates",
+    "Externalize STORE_STATE, shipping tariffs, free-shipping threshold and discount percentages to application.yml or a configuration entity",
+    "Expand test coverage: unit tests with Mockito for CheckoutService, MockMvc tests for the controller, a WireMock-based test for ViaCEP failures, and regression tests for the shipping-threshold bug and empty-cart checkout"
+  ]
+}
